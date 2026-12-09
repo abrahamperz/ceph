@@ -370,6 +370,21 @@ protected:
     std::shared_mutex metrics_lock;
 };
 
+// A range of fscrypt blocks, [first, last], that an encrypted write
+// rewrites. An unaligned write reads, merges and writes back whole blocks,
+// so two writes to one block must not overlap in time, or the later one
+// writes back the old block and drops the bytes of the other.
+struct FSCryptBlockRange {
+  uint64_t first = 0;
+  uint64_t last = 0;
+  bool granted = false;
+  Context *on_grant = nullptr;
+
+  bool overlaps(const FSCryptBlockRange& o) const {
+    return first <= o.last && o.first <= last;
+  }
+};
+
 class Client : public Dispatcher, public md_config_obs_t {
 public:
   friend class C_Block_Sync; // Calls block map and protected helpers
@@ -1895,6 +1910,11 @@ private:
     std::unique_ptr<iofinish_method_ctx<WriteEncMgr> > finish_read_start_ctx;
     std::unique_ptr<iofinish_method_ctx<WriteEncMgr> > finish_read_end_ctx;
 
+    // the blocks this write rewrites, queued on in->fscrypt_write_ranges
+    FSCryptBlockRange block_range;
+    // result of the write for a blocking caller
+    int rmw_r{0};
+
     bool try_finish(int r) {
       if (is_finished) {
         return true;
@@ -1910,6 +1930,8 @@ private:
     }
 
     int read(uint64_t off, uint64_t len, bufferlist *bl, iofinish_method_ctx<WriteEncMgr> *ioctx);
+    bool reserve_blocks();
+    int start_rmw();
 
   protected:
     virtual int do_write() = 0;
@@ -1939,6 +1961,7 @@ private:
     }
 
     int read_modify_write(Context *iofinish);
+    void release_blocks();
 
     void finish_read_start_cb(int r) {
       finish_read_start(r);
@@ -2013,6 +2036,10 @@ private:
       size = _size;
     }
 
+    void set_enc_mgr(ceph::ref_t<WriteEncMgr> mgr) {
+      enc_mgr = std::move(mgr);
+    }
+
   private:
     Client *clnt;
     Context *onfinish;
@@ -2033,6 +2060,8 @@ private:
     bool iofinished;
     bool onuninlinefinished;
     bool fsync_finished;
+    // keeps the fscrypt blocks of the write reserved until finish_io
+    ceph::ref_t<WriteEncMgr> enc_mgr;
     bool try_complete();
   };
 

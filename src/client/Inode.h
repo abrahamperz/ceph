@@ -39,6 +39,7 @@ class MetaRequest;
 class filepath;
 class Fh;
 class FSCrypt;
+struct FSCryptBlockRange;
 
 class Cap {
 public:
@@ -183,6 +184,11 @@ struct Inode : RefCountedObject {
   FSCryptContextRef fscrypt_ctx;
   FSCryptKeyValidatorRef fscrypt_key_validator;
 #endif
+  // Block ranges of the encrypted writes in flight on this inode, in
+  // submission order. A range is granted once no earlier entry overlaps it
+  // and is removed when its write has completed. Protected by client_lock.
+  std::list<FSCryptBlockRange*> fscrypt_write_ranges;
+
   uint64_t effective_size() const;
   void set_effective_size(uint64_t size);
 

@@ -12853,6 +12853,13 @@ void Client::C_Write_Finisher::finish_io(int r)
     r = clnt->_write_success(f, start, fpos, req_ofs, req_size, offset, size, in, encrypted);
   }
 
+  // The data and the new size are in place, so the next write to these
+  // fscrypt blocks can read them.
+  if (enc_mgr) {
+    enc_mgr->release_blocks();
+    enc_mgr.reset();
+  }
+
   iofinished = true;
   iofinished_r = r;
   fini = try_complete();
@@ -13017,8 +13024,6 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
 #if defined(__linux__)
   ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
 
-  int r = 0;
-
   start_block = fscrypt_block_from_ofs(offset);
   start_block_ofs = fscrypt_block_start(offset);
   ofs_in_start_block = fscrypt_ofs_in_block(offset);
@@ -13034,12 +13039,97 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
     clnt->logger->inc(l_c_fscrypt_wr_amp, amp_x100);
   }
 
+  if (!reserve_blocks()) {
+    ldout(cct, 10) << __func__ << " blocks " << start_block << "-" << end_block
+                   << " busy, waiting" << dendl;
+    if (async) {
+      // Start once the earlier writes to these blocks have completed. The
+      // result reaches the caller through iofinish.
+      ceph::ref_t<WriteEncMgr> mgr(this);
+      block_range.on_grant = new C_OnFinisher(
+        new C_Lock_Client_Finisher(clnt, new LambdaContext([mgr](int) {
+          mgr->start_rmw();
+        })),
+        &clnt->objecter_finisher);
+      return 0;
+    }
+
+    C_SaferCond granted("Client::WriteEncMgr::read_modify_write");
+    block_range.on_grant = &granted;
+    clnt->client_lock.unlock();
+    granted.wait();
+    clnt->client_lock.lock();
+  }
+
+  return start_rmw();
+#endif
+}
+
+#if defined(__linux__)
+bool Client::WriteEncMgr::reserve_blocks()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+  block_range.first = start_block;
+  block_range.last = end_block;
+
+  auto& ranges = in->fscrypt_write_ranges;
+  block_range.granted = std::none_of(ranges.begin(), ranges.end(),
+    [this](const FSCryptBlockRange *r) {
+      return r->overlaps(block_range);
+    });
+  ranges.push_back(&block_range);
+
+  return block_range.granted;
+}
+#endif
+
+void Client::WriteEncMgr::release_blocks()
+{
+#if defined(__linux__)
+  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+  if (!block_range.granted) {
+    return;
+  }
+  block_range.granted = false;
+
+  auto& ranges = in->fscrypt_write_ranges;
+  ranges.remove(&block_range);
+
+  // Grant, in submission order, each waiting range that no earlier entry
+  // overlaps any more.
+  for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+    FSCryptBlockRange *r = *it;
+    if (r->granted) {
+      continue;
+    }
+    if (std::any_of(ranges.begin(), it, [r](const FSCryptBlockRange *e) {
+          return e->overlaps(*r);
+        })) {
+      continue;
+    }
+    r->granted = true;
+    Context *on_grant = r->on_grant;
+    r->on_grant = nullptr;
+    on_grant->complete(0);
+  }
+#endif
+}
+
+#if defined(__linux__)
+int Client::WriteEncMgr::start_rmw()
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(clnt->client_lock));
+
+  // The write may complete, and drop the last outside reference, before
+  // this returns.
+  ceph::ref_t<WriteEncMgr> self(this);
+  int r = 0;
+
   need_read_start = ofs_in_start_block > 0 || (ofs_in_start_block == 0 && ((endoff - offset) < FSCRYPT_BLOCK_SIZE));
   need_read_end = (endoff <= in->effective_size() && ofs_in_end_block < FSCRYPT_BLOCK_SIZE && start_block != end_block);
   read_start_size = FSCRYPT_BLOCK_SIZE;
-
-  bool need_read = need_read_start | need_read_end;
-
 
   if (need_read_start) {
     finish_read_start_ctx.reset(new iofinish_method_ctx<WriteEncMgr>(*this, &WriteEncMgr::finish_read_start_cb, &aioc));
@@ -13049,11 +13139,10 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
       finish_read_start_ctx.reset();
 
       ldout(cct, 0) << "failed to read first block: r=" << r << dendl;
-      goto done;
     }
   }
 
-  if (need_read_end) {
+  if (need_read_end && r >= 0) {
     finish_read_end_ctx.reset(new iofinish_method_ctx<WriteEncMgr>(*this, &WriteEncMgr::finish_read_end_cb, &aioc));
 
     r = read(end_block_ofs, FSCRYPT_BLOCK_SIZE, &endbl, finish_read_end_ctx.get());
@@ -13061,13 +13150,14 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
       finish_read_end_ctx.reset();
 
       ldout(cct, 0) << "failed to read end block: r=" << r << dendl;
-      goto done;
     }
   }
 
+  // Also after a failed read: do_try_finish() completes the write with the
+  // error once no read is in flight any more.
   is_ready_to_finish = true;
 
-  if (need_read && !async) {
+  if (!async && (finish_read_start_ctx || finish_read_end_ctx)) {
     clnt->client_lock.unlock();
 
     if (finish_read_start_ctx) {
@@ -13079,13 +13169,8 @@ int Client::WriteEncMgr::read_modify_write(Context *_iofinish)
     }
 
     clnt->client_lock.lock();
-
-    r = aioc.get_retcode();
-    // fallthrough
   }
 
-
-done:
   if (async) {
     if (finish_read_start_ctx) {
       finish_read_start_ctx->release();
@@ -13097,9 +13182,11 @@ done:
   }
 
   try_finish(r);
-  return r;
-#endif
+
+  // an async caller gets the result through iofinish
+  return async ? 0 : rmw_r;
 }
+#endif
 
 #if defined(__linux__)
 void Client::WriteEncMgr::finish_read_start(int r)
@@ -13167,25 +13254,41 @@ bool Client::WriteEncMgr::do_try_finish(int r)
     return false;
   }
 
+  // a read may have failed before the callback that got us here
+  int read_r = aioc.get_retcode();
+  if (r >= 0 && read_r < 0) {
+    r = read_r;
+  }
+
   if (r >= 0) {
     offset = start_block_ofs;
 
-    pbl = &encbl;
     auto enc_start = mono_clock_now();
     r = denc->encrypt_bl(offset, bl.length(), bl, &encbl);
     clnt->logger->tinc(l_c_fscrypt_enc_lat, mono_clock_now() - enc_start);
     if (r < 0) {
       ldout(cct, 0) << "failed to encrypt bl: r=" << r << dendl;
+    } else {
+      pbl = &encbl;
+      size = encbl.length();
     }
-
-    size = encbl.length();
   }
 
   clnt->put_cap_ref(in, CEPH_CAP_FILE_RD);
 
+  if (r < 0) {
+    // bl is plaintext and may be missing the rest of its blocks, so it
+    // must not reach the OSDs. Fail the write instead. The completion
+    // paths drop the FILE_BUFFER ref that do_write() would have taken.
+    rmw_r = r;
+    clnt->get_cap_ref(in, CEPH_CAP_FILE_BUFFER);
+    iofinish->complete(r);
+    return true;
+  }
+
   update_write_params();
 
-  r = do_write();
+  rmw_r = do_write();
   return true;
 }
 #endif
@@ -13400,6 +13503,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
                         do_fsync, syncdataonly, enc_mgr->encrypted()));
 
     cwf_iofinish->CWF = cwf.get();
+    cwf->set_enc_mgr(enc_mgr);
       logger->inc(l_c_aio_ops);
       inc_aio_in_flight();
   }
@@ -13412,7 +13516,7 @@ int64_t Client::_write(Fh *f, int64_t offset, uint64_t size, bufferlist bl,
     // async, caching, non-blocking.
     ldout(cct, 10) << " _write_oc " << dendl;
     r = enc_mgr->read_modify_write(iofinish.get());
-    if (r < 0) {
+    if (r < 0 && onfinish) {
       ldout(cct, 0) << __func__ << "(): enc_mgr read failed (r=" << r << ")" << dendl;
       put_cap_ref(in, CEPH_CAP_FILE_WR);
       return r;
@@ -13533,6 +13637,8 @@ success:
 done:
 
   // can not get here if non-blocking caller (onfinish != nullptr)
+
+  enc_mgr->release_blocks();
 
   if (nullptr != onuninline) {
     client_lock.unlock();

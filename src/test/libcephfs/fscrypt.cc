@@ -27,7 +27,10 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/uio.h>
+#include <chrono>
+#include <future>
 #include <iostream>
+#include <thread>
 #include <vector>
 #include "json_spirit/json_spirit.h"
 
@@ -991,6 +994,112 @@ TEST(FSCrypt, RemoveBusyCreate) {
 // FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE
 // if this test fails, it means that these ops has been impleneted AND we must reject these ops for encrypted files
 // see https://www.kernel.org/doc/html/v4.18/filesystems/fscrypt.html Access Semantics section
+// Writes of 100 bytes at k * 128 all land in one fscrypt block, so each one
+// is a read-modify-write of that block. Running them at the same time must
+// not lose any of them.
+static void check_concurrent_unaligned_writes(const char *client_oc,
+                                              bool nonblocking)
+{
+  struct ceph_mount_info *cmount;
+  ASSERT_EQ(0, ceph_create(&cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_read_file(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_parse_env(cmount, NULL));
+  ASSERT_EQ(0, ceph_conf_set(cmount, "client_oc", client_oc));
+  ASSERT_EQ(0, ceph_mount(cmount, NULL));
+
+  string dir_path = get_unique_dir_name();
+  ASSERT_EQ(0, ceph_mkdir(cmount, dir_path.c_str(), 0777));
+  int fd = ceph_open(cmount, dir_path.c_str(), O_DIRECTORY, 0);
+  ASSERT_LE(0, fd);
+  char keyid[FSCRYPT_KEY_IDENTIFIER_SIZE];
+  ASSERT_EQ(0, ceph_add_fscrypt_key(cmount, fscrypt_key, sizeof(fscrypt_key), keyid, 0));
+  struct fscrypt_policy_v2 policy;
+  populate_policy(keyid, &policy);
+  ASSERT_EQ(0, ceph_set_fscrypt_policy_v2(cmount, fd, &policy));
+  ceph_close(cmount, fd);
+
+  UserPerm *perms = ceph_mount_perms(cmount);
+  Inode *root, *dir, *in;
+  struct ceph_statx stx;
+  ASSERT_EQ(0, ceph_ll_lookup_root(cmount, &root));
+  ASSERT_EQ(0, ceph_ll_lookup(cmount, root, dir_path.c_str(), &dir, &stx, 0, 0, perms));
+  Fh *fh;
+  ASSERT_EQ(0, ceph_ll_create(cmount, dir, "file", 0600, O_RDWR|O_CREAT|O_TRUNC,
+                              &in, &fh, &stx, 0, 0, perms));
+
+  char block[4096];
+  memset(block, 'a', sizeof(block));
+  ASSERT_EQ((int)sizeof(block), ceph_ll_write(cmount, fh, 0, sizeof(block), block));
+  ASSERT_EQ(0, ceph_ll_fsync(cmount, fh, 0));
+
+  constexpr int N = 32;
+  constexpr int LEN = 100;
+  struct Op {
+    std::promise<int64_t> done;
+    char buf[LEN];
+    struct iovec iov;
+    struct ceph_ll_io_info io;
+  };
+  std::vector<std::unique_ptr<Op>> ops;
+  std::vector<std::future<int64_t>> results;
+  std::vector<std::thread> threads;
+  for (int k = 0; k < N; ++k) {
+    auto op = std::make_unique<Op>();
+    memset(op->buf, 'A' + (k % 26), LEN);
+    op->iov = {op->buf, LEN};
+    results.push_back(op->done.get_future());
+    if (nonblocking) {
+      memset(&op->io, 0, sizeof(op->io));
+      op->io.callback = [](struct ceph_ll_io_info *io) {
+        static_cast<Op*>(io->priv)->done.set_value(io->result);
+      };
+      op->io.priv = op.get();
+      op->io.fh = fh;
+      op->io.iov = &op->iov;
+      op->io.iovcnt = 1;
+      op->io.off = k * 128;
+      op->io.write = true;
+      ASSERT_LE(0, ceph_ll_nonblocking_readv_writev(cmount, &op->io));
+    } else {
+      threads.emplace_back([cmount, fh, k, p = op.get()] {
+        p->done.set_value(ceph_ll_write(cmount, fh, k * 128, LEN, p->buf));
+      });
+    }
+    ops.push_back(std::move(op));
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  for (auto& f : results) {
+    ASSERT_EQ(std::future_status::ready, f.wait_for(std::chrono::seconds(60)));
+    ASSERT_EQ(LEN, f.get());
+  }
+
+  char out[4096];
+  ASSERT_EQ((int)sizeof(out), ceph_ll_read(cmount, fh, 0, sizeof(out), out));
+  for (int i = 0; i < (int)sizeof(out); ++i) {
+    char expected = (i % 128 < LEN) ? 'A' + (i / 128) % 26 : 'a';
+    ASSERT_EQ(expected, out[i]) << "offset " << i;
+  }
+
+  ASSERT_EQ(0, ceph_ll_close(cmount, fh));
+  ASSERT_EQ(0, ceph_ll_unlink(cmount, dir, "file", perms));
+  ceph_ll_put(cmount, in);
+  ceph_ll_put(cmount, dir);
+  ASSERT_EQ(0, ceph_rmdir(cmount, dir_path.c_str()));
+  ceph_shutdown(cmount);
+}
+
+TEST(FSCrypt, ConcurrentUnalignedWritesNonblocking) {
+  ASSERT_NO_FATAL_FAILURE(check_concurrent_unaligned_writes("false", true));
+  ASSERT_NO_FATAL_FAILURE(check_concurrent_unaligned_writes("true", true));
+}
+
+TEST(FSCrypt, ConcurrentUnalignedWritesBlocking) {
+  ASSERT_NO_FATAL_FAILURE(check_concurrent_unaligned_writes("false", false));
+  ASSERT_NO_FATAL_FAILURE(check_concurrent_unaligned_writes("true", false));
+}
+
 TEST(FSCrypt, FallocateNotImplemented) {
   struct ceph_mount_info *cmount;
   int r = init_mount(&cmount);
